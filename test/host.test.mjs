@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { chmod, mkdtemp, mkdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import * as plugin from '../index.js'
@@ -482,7 +482,7 @@ test('deleteSession restores a pinned conversation when the log cannot be remove
         ['insert', 'w1', SESSION_ID, null],
         ['pin', SESSION_ID],
       ])
-      assert.equal((await stat(directory)).isDirectory(), true, 'the log survives a refused delete')
+      assert.equal((await stat(directory)).isDirectory(), true, 'the session directory survives a refused delete')
     })
   } finally {
     await chmod(root, 0o700).catch(() => {})
@@ -619,4 +619,86 @@ test('the delete endpoint rejects a malformed session id without touching storag
   assert.equal(res.status, 400)
   assert.equal(JSON.parse(res.body).code, 'invalid-session-id')
   assert.deepEqual(calls, [])
+})
+
+// --- scoped organization ----------------------------------------------------
+
+test('filterSessionsForScope keeps the workspace and ungrouped conversations below it', () => {
+  const scope = { id: 'w1', path: '/home/u/project', realPath: '/home/u/project' }
+  const sessions = [
+    { sessionId: 'owned', workspaceId: 'w1', cwd: '/home/u/project' },
+    { sessionId: 'other', workspaceId: 'w2', cwd: '/home/u/other' },
+    { sessionId: 'inside', workspaceId: null, cwd: '/home/u/project/sub' },
+    { sessionId: 'same', workspaceId: null, cwd: '/home/u/project' },
+    { sessionId: 'outside', workspaceId: null, cwd: '/home/u/other' },
+    { sessionId: 'no-folder', workspaceId: null, cwd: null },
+  ]
+  assert.deepEqual(
+    plugin.filterSessionsForScope(sessions, scope).map((session) => session.sessionId),
+    ['owned', 'inside', 'same'],
+  )
+  assert.equal(plugin.filterSessionsForScope(sessions, undefined), sessions)
+})
+
+test('the plan endpoint scopes to one workspace and leaves other workspaces alone', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-organize-scope-'))
+  try {
+    const other = join(root, 'other')
+    const project = join(root, 'new-project')
+    await mkdir(other)
+    await mkdir(project)
+    const scope = { id: 'w1', title: 'Scope', path: root, sessionIds: ['s1'] }
+    const elsewhere = { id: 'w2', title: 'Elsewhere', path: other, sessionIds: ['s2'] }
+    const route = captureRoute({
+      admit: () => ({ peer: { principal: { kind: 'owner' } } }),
+      workspaceRegistry: {
+        list: () => [scope, elsewhere],
+        archivedSessionIds: [],
+        pinnedSessionIds: [],
+      },
+      sessionQuery: {
+        listSessions: async () => [
+          { header: { id: 's1', cwd: root } },
+          { header: { id: 's2', cwd: other } },
+          { header: { id: 's3', cwd: project } },
+        ],
+      },
+      get(name) {
+        return name === 'sessionProjectionCache'
+          ? { cachedSnapshot: () => ({ values: { title: '' } }) }
+          : undefined
+      },
+    })
+    const organize = route.routes.find((candidate) => candidate.path === '/organize')
+    const { req, emit } = request('POST', 'application/json', JSON.stringify({ mode: 'plan', workspaceId: 'w1' }))
+    const res = fakeResponse()
+    const pending = organize.handler(req, res)
+    emit()
+    await pending
+    assert.equal(res.status, 200)
+    const plan = JSON.parse(res.body).plan
+    assert.deepEqual(plan.scope, { workspaceId: 'w1', title: 'Scope', path: root })
+    assert.equal(plan.summary.considered, 2, 'the other workspace conversation is excluded')
+    assert.equal(plan.targets.length, 1)
+    assert.equal(plan.targets[0].path, await realpath(project))
+    assert.deepEqual(plan.targets[0].sessions.map((session) => [session.sessionId, session.mode]), [['s3', 'attach']])
+    assert.equal(plan.stays.some((session) => session.sessionId === 's2'), false, 's2 is not in this plan')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('the plan endpoint refuses an unknown workspace id', async () => {
+  const route = captureRoute({
+    admit: () => ({ peer: { principal: { kind: 'owner' } } }),
+    workspaceRegistry: { list: () => [], archivedSessionIds: [], pinnedSessionIds: [] },
+  })
+  const organize = route.routes.find((candidate) => candidate.path === '/organize')
+  const { req, emit } = request('POST', 'application/json', JSON.stringify({ mode: 'plan', workspaceId: 'missing' }))
+  const res = fakeResponse()
+  const pending = organize.handler(req, res)
+  emit()
+  await pending
+  assert.equal(res.status, 404)
+  assert.equal(JSON.parse(res.body).code, 'workspace-not-found')
 })

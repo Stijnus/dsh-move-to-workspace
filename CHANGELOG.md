@@ -6,11 +6,25 @@
 
 - Session actions now contribute through Harness's shared context menu
   (`ctx.contextMenus`) instead of the legacy slot. Move and Delete keep their
-  icons and ordering, and Delete picks up the native destructive styling and a
-  separator. The plugin now requires DeepSeek Harness `0.2.2-rc.5` or newer.
+  icons and ordering; Delete picks up the native destructive styling and sits in
+  the footer below Archive. The plugin now requires DeepSeek Harness
+  `0.2.2-rc.5` or newer.
 - Removed the plugin's Rename row. Harness registers its own structured Rename
   action, so the legacy shadow produced a second Rename entry that could not be
   elected away.
+- **Organize conversations…** now lives on a workspace's **…** menu and plans
+  only that workspace: its conversations plus ungrouped conversations inside its
+  folder. Other workspaces are left alone. A conversation outside every
+  workspace folder gets **Organize all conversations…** in its own menu.
+- Organize reports partial failures with localized reasons, removes the
+  conversations that already moved from the preview so a retry cannot re-archive
+  them, keeps the dialog open with an `Organized N conversations` confirmation,
+  and traps/restores focus like the move dialog.
+- Organize apply results keep `sessionId` for the original conversation and add
+  `newSessionId` for the copy; a global plan is still available when no
+  `workspaceId` is sent.
+- Workspace containment checks use the platform path separator, so organize
+  works on Windows as well.
 
 ### Fixed
 
@@ -31,6 +45,10 @@
 - Host tests for deletion: success, unsafe location, missing log, live session,
   unknown/subagent/malformed ids, detach failure, removal failure with rollback,
   cache cleanup, and the route-level id refusal.
+- Host tests for scoped organization: the scope filter, a scoped plan that
+  excludes another workspace, and the unknown-workspace refusal.
+- Client tests for the footer Delete action and the ungrouped-only global
+  organize entry.
 
 ## 0.1.13 — 2026-10-28
 

@@ -20,12 +20,14 @@ window.__ModuleLoader__.load({
     const ENDPOINT = '/move-to-workspace'
     const ORGANIZE_ENDPOINT = '/organize'
     const DELETE_ENDPOINT = '/delete-session'
-    const MENU_SLOT = 'sidebar.workspaces.session.menu.item'
     const OVERLAY_SLOT = 'shell.overlay'
     const MOVE_ORDER = 350
     const DELETE_ORDER = 700
+    const ORGANIZE_ORDER = 150
+    const ORGANIZE_ALL_ORDER = 40
     const MOVE_ICON = 'move-to-workspace.move'
     const DELETE_ICON = 'move-to-workspace.delete'
+    const ORGANIZE_ICON = 'move-to-workspace.organize'
 
     /** Quiet, user-initiated suite star link. */
     const STAR_SUITE_URL = 'https://github.com/Stijnus?tab=repositories&q=dsh'
@@ -34,11 +36,13 @@ window.__ModuleLoader__.load({
       en: {
         'menu.label': 'Move to workspace…',
         'organize.menu': 'Organize conversations…',
+        'organize.menuAll': 'Organize all conversations…',
         'organize.title': 'Organize conversations',
         'organize.description':
           'Group current conversations into project workspaces by their folders and titles. Review the plan below — nothing moves until you confirm.',
+        'organize.scope': 'Only conversations in “{title}” are considered.',
         'organize.loading': 'Scanning conversations…',
-        'organize.empty': 'Everything is already organized.',
+        'organize.empty': 'No conversation can be grouped automatically here.',
         'organize.summary':
           '{considered} conversations · {moves} to move · {create} workspace(s) to create · {reuse} to reuse · {stays} stay put',
         'organize.create': 'CREATE',
@@ -52,6 +56,7 @@ window.__ModuleLoader__.load({
         'organize.applying': 'Organizing…',
         'organize.noSelection': 'Select at least one workspace.',
         'organize.applyFailed': '{count} conversation(s) could not be moved: {detail}',
+        'organize.applyError': 'The selection could not be organized.',
         'organize.planFailed': 'The organization plan could not be loaded.',
         'organize.done': 'Organized {count} conversations.',
         'delete.menu': 'Delete conversation…',
@@ -114,11 +119,13 @@ window.__ModuleLoader__.load({
       zh: {
         'menu.label': '移动到工作区…',
         'organize.menu': '自动整理会话…',
+        'organize.menuAll': '整理全部会话…',
         'organize.title': '自动整理会话',
         'organize.description':
           '按文件夹与标题将当前会话归入对应的项目工作区。请先检查下面的计划，确认之前不会移动任何内容。',
+        'organize.scope': '仅考虑“{title}”中的会话。',
         'organize.loading': '正在扫描会话…',
-        'organize.empty': '所有会话都已整理好。',
+        'organize.empty': '这里没有可自动整理的会话。',
         'organize.summary':
           '{considered} 个会话 · {moves} 个将移动 · 新建 {create} 个工作区 · 复用 {reuse} 个 · {stays} 个保持不变',
         'organize.create': '新建',
@@ -132,6 +139,7 @@ window.__ModuleLoader__.load({
         'organize.applying': '正在整理…',
         'organize.noSelection': '请至少选择一个工作区。',
         'organize.applyFailed': '{count} 个会话无法移动：{detail}',
+        'organize.applyError': '无法整理所选内容。',
         'organize.planFailed': '无法加载整理计划。',
         'organize.done': '已整理 {count} 个会话。',
         'delete.menu': '删除会话…',
@@ -241,27 +249,6 @@ window.__ModuleLoader__.load({
       return current
     }
 
-    const MENU_ITEM_STYLE = {
-      display: 'flex',
-      alignItems: 'center',
-      gap: '8px',
-      width: '100%',
-      minHeight: '28px',
-      boxSizing: 'border-box',
-      padding: '6px 8px',
-      border: 'none',
-      borderRadius: '6px',
-      background: 'transparent',
-      color: 'var(--dsw-alias-label-primary)',
-      font: 'inherit',
-      fontSize: '13px',
-      lineHeight: '20px',
-      textAlign: 'left',
-      cursor: 'pointer',
-    }
-
-    const MENU_ITEM_HOVER_STYLE = { background: 'var(--dsw-alias-bg-layer-2)' }
-
     const BACKDROP_STYLE = {
       position: 'fixed',
       inset: 0,
@@ -368,6 +355,12 @@ window.__ModuleLoader__.load({
       fontSize: '13px',
       lineHeight: '20px',
       color: 'var(--dsw-alias-state-error-primary)',
+    }
+    const DONE_STYLE = {
+      margin: 0,
+      fontSize: '13px',
+      lineHeight: '20px',
+      color: 'var(--dsw-alias-label-primary)',
     }
     const FOOTER_STYLE = {
       display: 'flex',
@@ -709,32 +702,42 @@ window.__ModuleLoader__.load({
     }
 
     // The organize request lives at module scope for the same reason as the
-    // move dialog: the row menu unmounts with its popup.
-    let organizeOpen = false
+    // move dialog: the workspace menu unmounts with its popup.
+    let organizeRequest = null
     const organizeListeners = new Set()
 
-    function openOrganizeDialog() {
-      organizeOpen = true
-      for (const listener of organizeListeners) listener(true)
+    function openOrganizeDialog(scope) {
+      organizeRequest = {
+        workspaceId: typeof scope?.workspaceId === 'string' ? scope.workspaceId : null,
+        title: typeof scope?.title === 'string' ? scope.title : '',
+        nonce: `${Date.now()}-${Math.random()}`,
+      }
+      for (const listener of organizeListeners) listener(organizeRequest)
     }
 
     function closeOrganizeDialog() {
-      organizeOpen = false
-      for (const listener of organizeListeners) listener(false)
+      organizeRequest = null
+      for (const listener of organizeListeners) listener(null)
     }
 
-    function useOrganizeOpen() {
-      const [open, setOpen] = React.useState(organizeOpen)
+    function useOrganizeRequest() {
+      const [current, setCurrent] = React.useState(organizeRequest)
       React.useEffect(() => {
-        organizeListeners.add(setOpen)
-        setOpen(organizeOpen)
+        organizeListeners.add(setCurrent)
+        setCurrent(organizeRequest)
         return () => {
-          organizeListeners.delete(setOpen)
+          organizeListeners.delete(setCurrent)
         }
       }, [])
-      return open
+      return current
     }
 
+    const ORGANIZE_SCOPE_STYLE = {
+      margin: 0,
+      fontSize: '12px',
+      lineHeight: '18px',
+      color: 'var(--dsw-alias-label-secondary)',
+    }
     const ORGANIZE_SUMMARY_STYLE = {
       margin: 0,
       fontSize: '12px',
@@ -862,42 +865,14 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Global sidebar action: raise the organization preview.
-     * @param props - menu open state and locale.
-     * @returns the menu row.
-     */
-    function OrganizeConversationsMenuItem({ useMenuOpenState, t }) {
-      const [, setMenuOpen] = useMenuOpenState()
-      const [hover, setHover] = React.useState(false)
-      return h(
-        'button',
-        {
-          type: 'button',
-          role: 'menuitem',
-          style: hover ? { ...MENU_ITEM_STYLE, ...MENU_ITEM_HOVER_STYLE } : MENU_ITEM_STYLE,
-          onMouseEnter: () => setHover(true),
-          onMouseLeave: () => setHover(false),
-          onFocus: () => setHover(true),
-          onBlur: () => setHover(false),
-          onClick: () => {
-            setMenuOpen(false)
-            openOrganizeDialog()
-          },
-        },
-        h(OrganizeIcon),
-        h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, t('organize.menu')),
-      )
-    }
-
-    /**
      * The `shell.overlay` entry for the organization preview.
      * @param props - locale.
      * @returns the open dialog, or null.
      */
     function OrganizeDialogEntry({ t }) {
-      const open = useOrganizeOpen()
-      if (!open) return null
-      return h(OrganizeDialog, { t })
+      const request = useOrganizeRequest()
+      if (request === null) return null
+      return h(OrganizeDialog, { key: request.nonce, t, scope: request })
     }
 
     /**
@@ -906,13 +881,37 @@ window.__ModuleLoader__.load({
      * @param props - locale.
      * @returns the organization dialog.
      */
-    function OrganizeDialog({ t }) {
+    function OrganizeDialog({ t, scope }) {
       const [loading, setLoading] = React.useState(true)
       const [plan, setPlan] = React.useState(null)
       const [selected, setSelected] = React.useState(() => new Set())
       const [applying, setApplying] = React.useState(false)
       const [error, setError] = React.useState(null)
+      const [done, setDone] = React.useState(null)
       const cardRef = React.useRef(null)
+      const restoreFocusRef = React.useRef(null)
+
+      React.useEffect(() => {
+        restoreFocusRef.current = typeof document === 'undefined' ? null : document.activeElement
+        const card = cardRef.current
+        const initial = card?.querySelector('[data-autofocus]') ?? card?.querySelector('button')
+        initial?.focus()
+        return () => {
+          const previous = restoreFocusRef.current
+          if (previous !== null && typeof previous.focus === 'function') {
+            try {
+              previous.focus()
+            } catch {
+              // The workspace row may have moved or unmounted.
+            }
+          }
+        }
+      }, [])
+
+      const requestError = (payload, fallbackKey) => {
+        const key = ERROR_KEYS[typeof payload?.code === 'string' ? payload.code : '']
+        return key === undefined ? t(fallbackKey) : t(key)
+      }
 
       React.useEffect(() => {
         const controller = typeof AbortController === 'function' ? new AbortController() : undefined
@@ -922,13 +921,13 @@ window.__ModuleLoader__.load({
             const response = await fetch(ORGANIZE_ENDPOINT, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ mode: 'plan' }),
+              body: JSON.stringify(scope.workspaceId === null ? { mode: 'plan' } : { mode: 'plan', workspaceId: scope.workspaceId }),
               ...(controller === undefined ? {} : { signal: controller.signal }),
             })
             const payload = await response.json().catch(() => null)
             if (cancelled) return
             if (!response.ok || payload?.ok !== true) {
-              setError(t('organize.planFailed'))
+              setError(requestError(payload, 'organize.planFailed'))
               setLoading(false)
               return
             }
@@ -937,7 +936,7 @@ window.__ModuleLoader__.load({
             setLoading(false)
           } catch (reason) {
             if (cancelled) return
-            setError(t('organize.planFailed'))
+            setError(t('error.network'))
             setLoading(false)
           }
         })()
@@ -962,6 +961,23 @@ window.__ModuleLoader__.load({
       const close = () => {
         if (applying) return
         closeOrganizeDialog()
+      }
+
+      const trapTab = (event) => {
+        if (event.key !== 'Tab' || typeof document === 'undefined') return
+        const card = cardRef.current
+        if (card === null) return
+        const focusable = [...card.querySelectorAll('button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+        if (focusable.length === 0) return
+        const first = focusable[0]
+        const last = focusable[focusable.length - 1]
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault()
+          last.focus()
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault()
+          first.focus()
+        }
       }
 
       const targets = plan?.targets ?? []
@@ -1005,18 +1021,42 @@ window.__ModuleLoader__.load({
           const payload = await response.json().catch(() => null)
           if (!response.ok || payload?.ok !== true) {
             setApplying(false)
-            setError(t('organize.planFailed'))
+            setError(requestError(payload, 'organize.applyError'))
             return
           }
-          const failures = (payload.sessions ?? []).filter((session) => session.ok !== true)
+          const results = payload.sessions ?? []
+          const moved = new Set(results.filter((session) => session.ok === true).map((session) => session.sessionId))
+          if (moved.size > 0) {
+            // Drop the conversations that already moved so a retry after a
+            // partial failure never repeats an archived original.
+            setPlan((current) => {
+              if (current === null) return current
+              const targets = current.targets
+                .map((target) => ({ ...target, sessions: target.sessions.filter((session) => !moved.has(session.sessionId)) }))
+                .filter((target) => target.sessions.length > 0)
+              return {
+                ...current,
+                targets,
+                summary: {
+                  ...current.summary,
+                  moves: targets.reduce((sum, target) => sum + target.sessions.length, 0),
+                  targets: targets.length,
+                  create: targets.filter((target) => target.action === 'create').length,
+                  reuse: targets.filter((target) => target.action === 'reuse').length,
+                },
+              }
+            })
+          }
+          const failures = results.filter((session) => session.ok !== true)
           if (failures.length > 0) {
             setApplying(false)
-            const detail = failures.slice(0, 3).map((session) => session.code ?? 'failed').join(', ')
+            const detail = failures.slice(0, 3).map((session) => describeFailure(session, t)).join('; ')
             setError(t('organize.applyFailed').replace('{count}', String(failures.length)).replace('{detail}', detail))
             return
           }
           setApplying(false)
-          closeOrganizeDialog()
+          setDone(moved.size)
+          setError(null)
         } catch (reason) {
           setApplying(false)
           setError(t('error.network'))
@@ -1040,18 +1080,22 @@ window.__ModuleLoader__.load({
             role: 'dialog',
             'aria-modal': 'true',
             'aria-labelledby': 'organize-title',
-            'aria-describedby': 'organize-description',
+            'aria-describedby': scope.title === '' ? 'organize-description' : 'organize-description organize-scope',
             style: { ...CARD_STYLE, width: 'min(620px, calc(100vw - 32px))' },
+            onKeyDown: trapTab,
           },
           h('h2', { id: 'organize-title', style: TITLE_STYLE }, t('organize.title')),
           h('p', { id: 'organize-description', style: DESCRIPTION_STYLE }, t('organize.description')),
+          scope.title === ''
+            ? null
+            : h('p', { id: 'organize-scope', style: ORGANIZE_SCOPE_STYLE }, t('organize.scope').replace('{title}', scope.title)),
           loading ? h('p', { style: DESCRIPTION_STYLE }, t('organize.loading')) : null,
           !loading && plan === null ? h('div', { role: 'alert', style: ERROR_STYLE }, error ?? t('organize.planFailed')) : null,
           !loading && plan !== null
             ? h(
                 'div',
                 { style: { display: 'flex', flexDirection: 'column', gap: '10px', minHeight: 0 } },
-                h(
+                done === null ? h(
                   'p',
                   { style: ORGANIZE_SUMMARY_STYLE },
                   t('organize.summary')
@@ -1060,10 +1104,12 @@ window.__ModuleLoader__.load({
                     .replace('{create}', String(plan.summary.create))
                     .replace('{reuse}', String(plan.summary.reuse))
                     .replace('{stays}', String(plan.summary.stays)),
-                ),
-                targets.length === 0
+                ) : null,
+                done === null && targets.length === 0
                   ? h('p', { style: EMPTY_STYLE }, t('organize.empty'))
-                  : h(
+                  : null,
+                done === null && targets.length > 0
+                  ? h(
                       'label',
                       { style: ORGANIZE_SELECT_ALL_STYLE },
                       h('input', {
@@ -1074,10 +1120,10 @@ window.__ModuleLoader__.load({
                         style: { flex: 'none', accentColor: 'var(--dsw-alias-brand-primary)' },
                       }),
                       h('span', null, t('organize.selectAll')),
-                    ),
-                targets.length === 0
-                  ? null
-                  : h(
+                    )
+                  : null,
+                done === null && targets.length > 0
+                  ? h(
                       'div',
                       { style: ORGANIZE_LIST_STYLE },
                       targets.map((target) =>
@@ -1120,11 +1166,13 @@ window.__ModuleLoader__.load({
                             : null,
                         ),
                       ),
-                    ),
-                plan.summary.stays > 0
+                    )
+                  : null,
+                done === null && plan.summary.stays > 0
                   ? h('p', { style: ORGANIZE_STAYS_STYLE }, t('organize.stays').replace('{count}', String(plan.summary.stays)))
                   : null,
                 error === null ? null : h('div', { role: 'alert', style: ERROR_STYLE }, error),
+                done === null ? null : h('div', { role: 'status', style: DONE_STYLE }, t('organize.done').replace('{count}', String(done))),
               )
             : null,
           h(
@@ -1134,22 +1182,25 @@ window.__ModuleLoader__.load({
               'button',
               {
                 type: 'button',
+                'data-autofocus': true,
                 style: { ...BUTTON_SECONDARY, ...(applying ? BUTTON_DISABLED : {}) },
                 disabled: applying,
                 onClick: close,
               },
-              t('cancel'),
+              done === null ? t('cancel') : t('dialog.close'),
             ),
-            h(
-              'button',
-              {
-                type: 'button',
-                style: { ...BUTTON_PRIMARY, ...(applying || loading || selectedSessions === 0 ? BUTTON_DISABLED : {}) },
-                disabled: applying || loading || selectedSessions === 0,
-                onClick: apply,
-              },
-              applying ? t('organize.applying') : t('organize.confirm').replace('{count}', String(selectedSessions)),
-            ),
+            done === null
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    style: { ...BUTTON_PRIMARY, ...(applying || loading || selectedSessions === 0 ? BUTTON_DISABLED : {}) },
+                    disabled: applying || loading || selectedSessions === 0,
+                    onClick: apply,
+                  },
+                  applying ? t('organize.applying') : t('organize.confirm').replace('{count}', String(selectedSessions)),
+                )
+              : null,
           ),
         ),
       )
@@ -1413,6 +1464,8 @@ window.__ModuleLoader__.load({
           }
         }
         const archivedSessions = () => workspaceList?.getSnapshot().archivedSessionIds ?? []
+        const isGrouped = (sessionId) => (workspaceList?.getSnapshot().items ?? [])
+          .some((workspace) => workspace.sessionIds.includes(sessionId))
 
         ctx.slots.inject('contextMenu.icon', () =>
           ctx.slots.register({ name: 'contextMenu.icon', key: MOVE_ICON }, MoveIcon),
@@ -1420,10 +1473,13 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('contextMenu.icon', () =>
           ctx.slots.register({ name: 'contextMenu.icon', key: DELETE_ICON }, DeleteIcon),
         )
+        ctx.slots.inject('contextMenu.icon', () =>
+          ctx.slots.register({ name: 'contextMenu.icon', key: ORGANIZE_ICON }, OrganizeIcon),
+        )
 
-        // The shared structured menu is the supported Session-action surface in
-        // current Harness builds. The old legacy slot stays for Organize until
-        // it moves to its workspace-level entry point.
+        // The shared structured menu is the supported action surface in current
+        // Harness builds: session actions for a conversation, workspace actions
+        // for the folder-level Organize entry point.
         if (ctx.contextMenus !== undefined) {
           ctx.effect(() => ctx.contextMenus.register({
             id: 'move-to-workspace.move',
@@ -1449,22 +1505,37 @@ window.__ModuleLoader__.load({
               icon: { key: DELETE_ICON },
               danger: true,
               separatorBefore: true,
+              afterContent: true,
               run: () => openDeleteDialog(target.sessionId, target.displayTitle),
             }],
           }), 'move-to-workspace: delete menu')
-        }
 
-        ctx.slots.inject(MENU_SLOT, () =>
-          ctx.slots.register(
-            {
-              name: MENU_SLOT,
-              id: 'organize-conversations',
-              order: 40,
-              locale: NS,
-            },
-            OrganizeConversationsMenuItem,
-          ),
-        )
+          ctx.effect(() => ctx.contextMenus.register({
+            id: 'move-to-workspace.organize',
+            target: 'workspace',
+            order: ORGANIZE_ORDER,
+            observe: () => workspaceList === undefined ? [ctx.locale] : [ctx.locale, workspaceList],
+            resolve: (target) => [{
+              id: 'organize',
+              label: t('organize.menu'),
+              icon: { key: ORGANIZE_ICON },
+              run: () => openOrganizeDialog({ workspaceId: String(target.workspaceId), title: target.displayTitle }),
+            }],
+          }), 'move-to-workspace: organize menu')
+
+          ctx.effect(() => ctx.contextMenus.register({
+            id: 'move-to-workspace.organize-all',
+            target: 'session',
+            order: ORGANIZE_ALL_ORDER,
+            observe: () => workspaceList === undefined ? [ctx.locale] : [ctx.locale, workspaceList],
+            resolve: (target) => isGrouped(target.sessionId) || archivedSessions().includes(target.sessionId) ? [] : [{
+              id: 'organize-all',
+              label: t('organize.menuAll'),
+              icon: { key: ORGANIZE_ICON },
+              run: () => openOrganizeDialog(),
+            }],
+          }), 'move-to-workspace: organize all menu')
+        }
 
         ctx.slots.inject(OVERLAY_SLOT, () =>
           ctx.slots.register(

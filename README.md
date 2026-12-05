@@ -122,8 +122,8 @@ configuration and release steps are in [RELEASING.md](RELEASING.md).
 
 ## Delete a conversation
 
-The row menu's **Delete conversation…** sits next to Archive and permanently
-removes the stored session log. It always asks first: the confirmation names the
+The row menu's **Delete conversation…** sits below Archive, in the menu footer,
+and permanently removes the stored session log. It always asks first: the confirmation names the
 conversation, warns that the deletion cannot be undone, and points at Archive as
 the recoverable alternative.
 
@@ -141,15 +141,20 @@ history is gone for good.
 
 ## Organize conversations
 
-Choose **Organize conversations…** from any conversation's row menu. The plugin
-builds a dry-run plan for every current (non-archived, non-subagent)
-conversation:
+Open the **…** menu on a workspace row and choose **Organize conversations…**.
+The plan considers only that workspace: conversations it already accounts for,
+plus ungrouped conversations whose recorded folder is inside it. Other
+workspaces are untouched. For a conversation outside every workspace folder,
+its own **…** menu offers **Organize all conversations…** instead.
+
+For those current (non-archived, non-subagent) conversations the plugin builds a
+dry-run plan:
 
 - a conversation whose recorded folder is a project folder is grouped into a
   workspace at that folder — reused when one is registered, created when not;
 - a conversation that started in a catch-all workspace (such as the default
   workspace, which contains other workspaces) is matched by an unambiguous
-  title/folder-name match against project folders under that workspace and
+  title/folder-name match against project folders under catch-all workspaces and
   under `~/Developer/GitHub`.
 
 The preview lists each workspace group with **CREATE** or **REUSE**, its path,
@@ -171,7 +176,7 @@ archived in their previous workspace.
 | `package.json` | Bundle manifest (`dsh.bundle.patch`) and the browser half (`dsh.client`). |
 | `cordis.patch.yml` | Inserts the Host row `move-to-workspace`. |
 | `index.js` | Host half: the move, organize and delete endpoints, the copy/attach/archive operation, and the Session announcement. |
-| `client.js` | Browser half: the structured Move and Delete session actions, the organize preview, and the picker/confirmation dialogs. |
+| `client.js` | Browser half: the structured Move/Delete session actions, the workspace-level organize action and preview, and the picker/confirmation dialogs. |
 | `locale/en.json`, `locale/zh.json` | Plugin Manager title/description. |
 | `test/` | Node test-runner checks for the Host contract, the endpoint guards, and the Client registrations. |
 | `scripts/registry-doctor.mjs` | Reports and repairs a workspace registry left with duplicate folder rows or conversations owned twice (§ [Repairing a broken registry](#repairing-a-broken-registry)). |
@@ -185,7 +190,7 @@ All endpoints are same-origin and require the owner session; failures answer
 | Endpoint | Body | Result |
 | --- | --- | --- |
 | `POST /move-to-workspace` | `{ sessionId, workspaceId }` | `{ ok, sessionId, workspaceId, copied }`; running work refusals include `activity` entries (`turn`, `subagent`, `job`, `schedule`). |
-| `POST /organize` | `{ mode: "plan" }` | `{ ok, plan }` — workspace groups marked `create`/`reuse`, per-conversation `move`/`attach`, and the counts of conversations that stay put. |
+| `POST /organize` | `{ mode: "plan", workspaceId? }` | `{ ok, plan }` — workspace groups marked `create`/`reuse`, per-conversation `move`/`attach`, the counts that stay put, and the optional `plan.scope`. |
 | `POST /organize` | `{ mode: "apply", targets: [{ path, sessionIds }] }` | `{ ok, workspaces, sessions }` with per-workspace and per-conversation results. |
 | `POST /delete-session` | `{ sessionId }` | `{ ok, sessionId, removedLog, logDirectory, cacheRemoved, missing? }`; refuses live Sessions, subagent children, unmaterialized logs and unsafe locations. A failed removal carries `restored`. |
 
@@ -222,6 +227,8 @@ is changed. Reopen the app afterwards. The same check runs on demand:
 - The move needs the target workspace directory to exist. **New workspace…**
   needs a composed directory picker; without one the dialog reports that
   workspaces cannot be created from it.
+- Organize only considers the workspace you opened it from; conversations in
+  other workspaces are left alone.
 - The copy runs in-process on the Host thread; very large transcripts make the
   request proportionally longer.
 

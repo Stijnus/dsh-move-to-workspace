@@ -21,7 +21,7 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, readdir, realpath, rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, parse } from 'node:path'
+import { basename, dirname, isAbsolute, join, parse, sep } from 'node:path'
 
 export const name = 'move-to-workspace'
 
@@ -451,8 +451,16 @@ async function serveOrganize(ctx, request, response) {
       respond(response, 400, failure('invalid-body', 'The request body must be a JSON object.'))
       return
     }
+    let workspaceId
+    if (body.workspaceId !== undefined) {
+      if (typeof body.workspaceId !== 'string' || body.workspaceId === '') {
+        respond(response, 400, failure('invalid-body', 'workspaceId must be a non-empty string.'))
+        return
+      }
+      workspaceId = body.workspaceId
+    }
     if (body.mode === 'plan') {
-      const plan = await planFromHost(ctx)
+      const plan = await planFromHost(ctx, workspaceId)
       respond(response, 200, { ok: true, plan })
       return
     }
@@ -477,10 +485,9 @@ async function serveOrganize(ctx, request, response) {
  * @param ctx - host context.
  * @returns the organization plan.
  */
-async function planFromHost(ctx) {
+async function planFromHost(ctx, workspaceId) {
   const home = homedir()
   const registry = ctx.workspaceRegistry
-  const cache = ctx.get('sessionProjectionCache')
   const workspaces = await Promise.all(
     registry.list().map(async (workspace) => ({
       id: String(workspace.id),
@@ -490,6 +497,11 @@ async function planFromHost(ctx) {
       sessionIds: workspace.sessionIds.map(String),
     })),
   )
+  const scope = workspaceId === undefined ? undefined : workspaces.find((workspace) => workspace.id === workspaceId)
+  if (workspaceId !== undefined && scope === undefined) {
+    throw new MoveError(404, 'workspace-not-found', 'That workspace no longer exists.')
+  }
+  const cache = ctx.get('sessionProjectionCache')
   const accounted = new Map()
   for (const workspace of workspaces) for (const sessionId of workspace.sessionIds) accounted.set(sessionId, workspace)
   const records = await ctx.sessionQuery.listSessions()
@@ -518,9 +530,41 @@ async function planFromHost(ctx) {
   }
   const projects = await discoverProjects(workspaces, home)
   return {
-    ...planOrganization({ home, sessions, workspaces, projects }),
+    ...planOrganization({ home, sessions: filterSessionsForScope(sessions, scope), workspaces, projects }),
+    ...(scope === undefined
+      ? {}
+      : { scope: { workspaceId: scope.id, title: scope.title, path: scope.path } }),
     generatedAt: new Date().toISOString(),
   }
+}
+
+/**
+ * Restrict a plan to one Workspace: conversations accounted to it, plus
+ * ungrouped conversations whose recorded directory is inside its folder.
+ * @param sessions - every current conversation row.
+ * @param scope - the Workspace to plan for, or undefined for the global plan.
+ * @returns the conversations this plan may consider.
+ */
+export function filterSessionsForScope(sessions, scope) {
+  if (scope === undefined) return sessions
+  const scopePath = canonicalPathOf(scope)
+  return sessions.filter((session) => {
+    if (session.workspaceId !== null && session.workspaceId !== undefined) return session.workspaceId === scope.id
+    if (typeof session.cwd !== 'string' || session.cwd === '') return false
+    return isPathWithin(scopePath, session.cwd)
+  })
+}
+
+/**
+ * Whether a path is a parent of, or equal to, another canonical path.
+ * @param parent - candidate parent directory.
+ * @param child - path to test.
+ * @returns whether the child path is inside the parent.
+ */
+export function isPathWithin(parent, child) {
+  if (parent === child) return true
+  const normalized = parent.endsWith(sep) ? parent : parent + sep
+  return child.startsWith(normalized)
 }
 
 /**
@@ -543,16 +587,16 @@ const canonicalPathOf = (entry) => (typeof entry.realPath === 'string' && entry.
 
 async function discoverProjects(workspaces, home) {
   const catchAll = workspaces
-    .filter((workspace) => workspaces.some((other) => other.id !== workspace.id && canonicalPathOf(other).startsWith(canonicalPathOf(workspace) + '/')))
+    .filter((workspace) => workspaces.some((other) => other.id !== workspace.id && isPathWithin(canonicalPathOf(workspace), canonicalPathOf(other))))
     .map(canonicalPathOf)
-  const roots = new Set([`${home}/Developer/GitHub`, ...catchAll])
+  const roots = new Set([join(home, 'Developer', 'GitHub'), ...catchAll])
   const projects = []
   const seen = new Set()
   for (const root of roots) {
     const entries = await readdir(root, { withFileTypes: true }).catch(() => [])
     for (const entry of entries.slice(0, 300)) {
       if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') continue
-      const candidate = await realpath(`${root}/${entry.name}`).catch(() => undefined)
+      const candidate = await realpath(join(root, entry.name)).catch(() => undefined)
       if (candidate === undefined || seen.has(candidate)) continue
       seen.add(candidate)
       projects.push({ path: candidate, title: entry.name })
@@ -595,8 +639,7 @@ function isGenericDirectory(directory, home) {
 
 /** Last path segment of a directory. */
 function titleFromPath(targetPath) {
-  const segments = String(targetPath).split('/').filter((segment) => segment !== '')
-  return segments.at(-1) ?? targetPath
+  return basename(String(targetPath)) || String(targetPath)
 }
 
 /**
@@ -649,7 +692,7 @@ export function planOrganization(input) {
   const workspaceByPath = new Map(workspaces.map((workspace) => [canonicalPathOf(workspace), workspace]))
   const catchAllPaths = new Set(
     workspaces
-      .filter((workspace) => workspaces.some((other) => other.id !== workspace.id && canonicalPathOf(other).startsWith(canonicalPathOf(workspace) + '/')))
+      .filter((workspace) => workspaces.some((other) => other.id !== workspace.id && isPathWithin(canonicalPathOf(workspace), canonicalPathOf(other))))
       .map(canonicalPathOf),
   )
   const candidates = []
@@ -844,7 +887,13 @@ async function applyOrganization(ctx, targets) {
       }
       try {
         const result = await moveSession(ctx, sessionId, String(workspace.id))
-        sessionResults.push({ workspaceId: String(workspace.id), sessionId, ok: true, ...result })
+        sessionResults.push({
+          workspaceId: String(workspace.id),
+          sessionId,
+          ok: true,
+          newSessionId: result.sessionId,
+          copied: result.copied,
+        })
       } catch (error) {
         sessionResults.push({
           workspaceId: String(workspace.id),
