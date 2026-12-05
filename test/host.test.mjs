@@ -1,9 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, mkdir, rm, symlink } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
 import * as plugin from '../index.js'
 
 function fakeResponse() {
@@ -338,4 +338,285 @@ test('a workspace that adopts an already accounted session releases it', async (
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+// --- permanent deletion -----------------------------------------------------
+
+const SESSION_ID = 'session-00000000-0000-4000-8000-000000000001'
+const OTHER_ID = 'session-00000000-0000-4000-8000-000000000002'
+
+/** A workspace double that records membership changes. */
+function fakeWorkspace({ id, path, sessionIds = [], calls, failDetach = false }) {
+  const workspace = {
+    id,
+    path,
+    sessionIds: [...sessionIds],
+    async detachSession(sessionId) {
+      calls.push(['detach', id, sessionId])
+      if (failDetach) throw new Error('detach failed')
+      workspace.sessionIds = workspace.sessionIds.filter((value) => value !== sessionId)
+    },
+    async attachSession(sessionId) {
+      calls.push(['attach', id, sessionId])
+      if (!workspace.sessionIds.includes(sessionId)) workspace.sessionIds = [sessionId, ...workspace.sessionIds]
+    },
+    async insertSessionBefore(sessionId, beforeSessionId) {
+      calls.push(['insert', id, sessionId, beforeSessionId ?? null])
+    },
+  }
+  return workspace
+}
+
+/** A host context double for direct deleteSession calls. */
+function deleteContext({ snapshot, workspaces = [], archived = [], pinned = [], live = false, calls }) {
+  const events = []
+  let statCalls = 0
+  const registry = {
+    list: () => workspaces,
+    archivedSessionIds: archived,
+    pinnedSessionIds: pinned,
+    async unarchiveSession(id) { calls.push(['unarchive', id]) },
+    async archiveSession(id) { calls.push(['archive', id]) },
+    async unpinSession(id) { calls.push(['unpin', id]) },
+    async pinSession(id) { calls.push(['pin', id]) },
+  }
+  const ctx = {
+    logger: { warn() {} },
+    workspaceRegistry: registry,
+    sessionPersistence: {
+      async stat() {
+        statCalls += 1
+        return snapshot
+      },
+    },
+    get(name) {
+      if (name === 'sessions' && live) return { get: () => ({ id: SESSION_ID }) }
+      return undefined
+    },
+    emit(event, id) { events.push([event, id]) },
+  }
+  return { ctx, events, registry, statCalls: () => statCalls }
+}
+
+/** Point DSH_HOME at a temporary directory for one test. */
+async function withDshHome(run) {
+  const previous = process.env.DSH_HOME
+  const home = await mkdtemp(join(tmpdir(), 'dsh-delete-home-'))
+  process.env.DSH_HOME = home
+  try {
+    return await run(home)
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    await chmod(home, 0o700).catch(() => {})
+    await rm(home, { recursive: true, force: true })
+  }
+}
+
+/** Materialize the log layout the JSONL backend reports. */
+async function makeSessionLog(root, sessionId) {
+  const directory = join(root, sessionId)
+  await mkdir(directory, { recursive: true })
+  await writeFile(join(directory, 'session.v4.jsonl.zstd'), 'log')
+  return { directory, location: { kind: 'jsonl', path: join(directory, 'session.v4.jsonl.zstd') } }
+}
+
+/** The projection-cache row for one id under a temporary DSH home. */
+function cachePath(home, sessionId) {
+  return join(home, 'storages', 'session_projcache', 'sessions', sessionId + '.json')
+}
+
+test('deleteSession removes the log directory, cache row and membership', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-delete-ok-'))
+  try {
+    await withDshHome(async (home) => {
+      const { directory, location } = await makeSessionLog(root, SESSION_ID)
+      const cache = cachePath(home, SESSION_ID)
+      await mkdir(dirname(cache), { recursive: true })
+      await writeFile(cache, '{}')
+      const calls = []
+      const workspace = fakeWorkspace({ id: 'w1', path: root, sessionIds: [SESSION_ID, OTHER_ID], calls })
+      const snapshot = { header: { id: SESSION_ID, origin: 'user' }, location }
+      const { ctx, events } = deleteContext({ snapshot, workspaces: [workspace], archived: [SESSION_ID], calls })
+
+      const result = await plugin.deleteSession(ctx, SESSION_ID)
+
+      assert.deepEqual(calls, [['detach', 'w1', SESSION_ID], ['unarchive', SESSION_ID]])
+      assert.equal(result.removedLog, true)
+      assert.equal(result.cacheRemoved, true)
+      assert.equal(result.logDirectory, directory)
+      await assert.rejects(stat(directory), /ENOENT/)
+      await assert.rejects(stat(cache), /ENOENT/)
+      assert.deepEqual(events, [['api-session/removed', SESSION_ID]])
+    })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('deleteSession restores a pinned conversation when the log cannot be removed', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-delete-rollback-'))
+  try {
+    await withDshHome(async () => {
+      const { directory, location } = await makeSessionLog(root, SESSION_ID)
+      const calls = []
+      const workspace = fakeWorkspace({ id: 'w1', path: root, sessionIds: [SESSION_ID], calls })
+      const snapshot = { header: { id: SESSION_ID }, location }
+      const { ctx } = deleteContext({ snapshot, workspaces: [workspace], pinned: [SESSION_ID], calls })
+
+      // Removing the entry from its parent needs write permission on the root.
+      await chmod(root, 0o500)
+      try {
+        await assert.rejects(
+          plugin.deleteSession(ctx, SESSION_ID),
+          (error) => error.code === 'delete-failed' && error.details?.restored === true,
+        )
+      } finally {
+        await chmod(root, 0o700)
+      }
+
+      assert.deepEqual(calls, [
+        ['detach', 'w1', SESSION_ID],
+        ['unpin', SESSION_ID],
+        ['attach', 'w1', SESSION_ID],
+        ['insert', 'w1', SESSION_ID, null],
+        ['pin', SESSION_ID],
+      ])
+      assert.equal((await stat(directory)).isDirectory(), true, 'the log survives a refused delete')
+    })
+  } finally {
+    await chmod(root, 0o700).catch(() => {})
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('deleteSession aborts before removing anything when detaching fails', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-delete-detach-'))
+  try {
+    await withDshHome(async () => {
+      const { directory, location } = await makeSessionLog(root, SESSION_ID)
+      const calls = []
+      const workspace = fakeWorkspace({ id: 'w1', path: root, sessionIds: [SESSION_ID], calls, failDetach: true })
+      const { ctx } = deleteContext({ snapshot: { header: { id: SESSION_ID }, location }, workspaces: [workspace], calls })
+
+      await assert.rejects(
+        plugin.deleteSession(ctx, SESSION_ID),
+        (error) => error.code === 'delete-failed' && error.details?.restored === true,
+      )
+      assert.deepEqual(calls, [
+        ['detach', 'w1', SESSION_ID],
+        ['attach', 'w1', SESSION_ID],
+        ['insert', 'w1', SESSION_ID, null],
+      ])
+      assert.equal((await stat(directory)).isDirectory(), true)
+    })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('deleteSession refuses a location that is not the conversation directory', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-delete-unsafe-'))
+  try {
+    await withDshHome(async () => {
+      const calls = []
+      const workspace = fakeWorkspace({ id: 'w1', path: root, sessionIds: [SESSION_ID], calls })
+      const location = { kind: 'jsonl', path: join(root, 'shared', 'session.v4.jsonl.zstd') }
+      const { ctx } = deleteContext({ snapshot: { header: { id: SESSION_ID }, location }, workspaces: [workspace], calls })
+
+      await assert.rejects(plugin.deleteSession(ctx, SESSION_ID), (error) => error.code === 'delete-unsafe-path')
+      assert.deepEqual(calls, [], 'nothing is detached before the path is validated')
+    })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('deleteSession refuses a session with no materialized log', async () => {
+  await withDshHome(async () => {
+    const calls = []
+    const workspace = fakeWorkspace({ id: 'w1', path: '/tmp', sessionIds: [SESSION_ID], calls })
+    const { ctx } = deleteContext({ snapshot: { header: { id: SESSION_ID } }, workspaces: [workspace], calls })
+
+    await assert.rejects(plugin.deleteSession(ctx, SESSION_ID), (error) => error.code === 'session-unmaterialized')
+    assert.deepEqual(calls, [])
+  })
+})
+
+test('deleteSession refuses a live conversation before touching the registry', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-delete-live-'))
+  try {
+    await withDshHome(async () => {
+      const { location } = await makeSessionLog(root, SESSION_ID)
+      const calls = []
+      const workspace = fakeWorkspace({ id: 'w1', path: root, sessionIds: [SESSION_ID], calls })
+      const { ctx } = deleteContext({ snapshot: { header: { id: SESSION_ID }, location }, workspaces: [workspace], live: true, calls })
+
+      await assert.rejects(plugin.deleteSession(ctx, SESSION_ID), (error) => error.code === 'session-live')
+      assert.deepEqual(calls, [])
+    })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('deleteSession rejects unknown, subagent and malformed ids', async () => {
+  await withDshHome(async () => {
+    const calls = []
+    const missing = deleteContext({ snapshot: undefined, calls })
+    await assert.rejects(plugin.deleteSession(missing.ctx, SESSION_ID), (error) => error.code === 'session-not-found')
+
+    const subagent = deleteContext({ snapshot: { header: { id: SESSION_ID, origin: 'subagent' } }, calls })
+    await assert.rejects(plugin.deleteSession(subagent.ctx, SESSION_ID), (error) => error.code === 'subagent-session')
+
+    const malformed = deleteContext({ snapshot: undefined, calls })
+    await assert.rejects(plugin.deleteSession(malformed.ctx, '../session'), (error) => error.code === 'invalid-session-id')
+    assert.equal(malformed.statCalls(), 0, 'a malformed id is refused before any storage read')
+  })
+})
+
+test('deleteSession cleans membership when the log directory is already gone', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-delete-missing-'))
+  try {
+    await withDshHome(async () => {
+      const calls = []
+      const workspace = fakeWorkspace({ id: 'w1', path: root, sessionIds: [SESSION_ID], calls })
+      const location = { kind: 'jsonl', path: join(root, SESSION_ID, 'session.v4.jsonl.zstd') }
+      const { ctx } = deleteContext({ snapshot: { header: { id: SESSION_ID }, location }, workspaces: [workspace], calls })
+
+      const result = await plugin.deleteSession(ctx, SESSION_ID)
+      assert.equal(result.missing, true)
+      assert.equal(result.removedLog, true)
+      assert.deepEqual(calls, [['detach', 'w1', SESSION_ID]])
+    })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('sessionLogDirectory accepts only the session\'s own directory', () => {
+  const path = join('/tmp', 'root', 'session-abc', 'session.v4.jsonl.zstd')
+  assert.equal(plugin.sessionLogDirectory({ kind: 'jsonl', path }, 'session-abc'), join('/tmp', 'root', 'session-abc'))
+  assert.equal(plugin.sessionLogDirectory({ kind: 'jsonl', path }, 'session-other'), undefined)
+  assert.equal(plugin.sessionLogDirectory({ kind: 'jsonl', path: 'relative/session.v4.jsonl.zstd' }, 'session-abc'), undefined)
+  assert.equal(plugin.sessionLogDirectory(undefined, 'session-abc'), undefined)
+  assert.equal(plugin.sessionLogDirectory({ kind: 'jsonl', path: '/session-abc/x' }, 'session-abc'), undefined, 'a filesystem-root session directory is refused')
+})
+
+test('the delete endpoint rejects a malformed session id without touching storage', async () => {
+  const calls = []
+  const route = captureRoute({
+    admit: () => ({ peer: { principal: { kind: 'owner' } } }),
+    workspaceRegistry: { list: () => [], archivedSessionIds: [], pinnedSessionIds: [] },
+    sessionPersistence: { stat: async () => { calls.push('stat'); return undefined } },
+  })
+  const remove = route.routes.find((candidate) => candidate.path === '/delete-session')
+  const { req, emit } = request('POST', 'application/json', JSON.stringify({ sessionId: '../session' }))
+  const res = fakeResponse()
+  const pending = remove.handler(req, res)
+  emit()
+  await pending
+  assert.equal(res.status, 400)
+  assert.equal(JSON.parse(res.body).code, 'invalid-session-id')
+  assert.deepEqual(calls, [])
 })

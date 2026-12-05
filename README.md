@@ -120,13 +120,6 @@ The publishing workflow is
 [`.github/workflows/release.yml`](.github/workflows/release.yml); the publisher
 configuration and release steps are in [RELEASING.md](RELEASING.md).
 
-## Rename a conversation
-
-The row menu's **Rename** row is provided by the plugin and opens a confirmation
-dialog with the current title prefilled. The new title is saved only after you
-confirm; Cancel leaves it untouched. An empty title is refused, and a successful
-rename updates the sidebar row immediately.
-
 ## Delete a conversation
 
 The row menu's **Delete conversation…** sits next to Archive and permanently
@@ -134,12 +127,17 @@ removes the stored session log. It always asks first: the confirmation names the
 conversation, warns that the deletion cannot be undone, and points at Archive as
 the recoverable alternative.
 
-On confirmation the Host detaches the conversation from its workspace, clears
-its archive and pin membership, deletes the log directory and its
-projection-cache row, and removes the row from connected Clients. Deletion is
-refused with a stable error code while the conversation is currently open (a
-live Session holds the log) and for subagent child sessions. There is no undo,
-and unlike Archive the history is gone for good.
+On confirmation the Host checks that the stored log location really is this
+conversation's own directory, then detaches the conversation from its workspace,
+clears its archive and pin membership, deletes the log directory and its
+projection-cache row, and removes the row from connected Clients. A failed
+removal puts the grouping back and reports whether that rollback succeeded.
+
+Deletion is refused with a stable error code while the conversation is currently
+open (a live Session holds the log), for subagent child sessions, for a
+conversation whose log has not been written yet, and for a location that is not
+the conversation's own directory. There is no undo, and unlike Archive the
+history is gone for good.
 
 ## Organize conversations
 
@@ -172,8 +170,8 @@ archived in their previous workspace.
 | --- | --- |
 | `package.json` | Bundle manifest (`dsh.bundle.patch`) and the browser half (`dsh.client`). |
 | `cordis.patch.yml` | Inserts the Host row `move-to-workspace`. |
-| `index.js` | Host half: the `POST /move-to-workspace` endpoint, the copy/attach/archive operation, and the Session announcement. |
-| `client.js` | Browser half: the session row action, the workspace picker dialog, and its create-a-workspace row. |
+| `index.js` | Host half: the move, organize and delete endpoints, the copy/attach/archive operation, and the Session announcement. |
+| `client.js` | Browser half: the structured Move and Delete session actions, the organize preview, and the picker/confirmation dialogs. |
 | `locale/en.json`, `locale/zh.json` | Plugin Manager title/description. |
 | `test/` | Node test-runner checks for the Host contract, the endpoint guards, and the Client registrations. |
 | `scripts/registry-doctor.mjs` | Reports and repairs a workspace registry left with duplicate folder rows or conversations owned twice (§ [Repairing a broken registry](#repairing-a-broken-registry)). |
@@ -189,7 +187,7 @@ All endpoints are same-origin and require the owner session; failures answer
 | `POST /move-to-workspace` | `{ sessionId, workspaceId }` | `{ ok, sessionId, workspaceId, copied }`; running work refusals include `activity` entries (`turn`, `subagent`, `job`, `schedule`). |
 | `POST /organize` | `{ mode: "plan" }` | `{ ok, plan }` — workspace groups marked `create`/`reuse`, per-conversation `move`/`attach`, and the counts of conversations that stay put. |
 | `POST /organize` | `{ mode: "apply", targets: [{ path, sessionIds }] }` | `{ ok, workspaces, sessions }` with per-workspace and per-conversation results. |
-| `POST /delete-session` | `{ sessionId }` | `{ ok, sessionId, removedLog, logDirectory }`; refuses live Sessions and subagent children. |
+| `POST /delete-session` | `{ sessionId }` | `{ ok, sessionId, removedLog, logDirectory, cacheRemoved, missing? }`; refuses live Sessions, subagent children, unmaterialized logs and unsafe locations. A failed removal carries `restored`. |
 
 
 ## Repairing a broken registry
@@ -217,6 +215,8 @@ is changed. Reopen the app afterwards. The same check runs on demand:
 
 ## Limits
 
+- Requires DeepSeek Harness `0.2.2-rc.5` or newer: the row actions register through
+  the shared context menu, which older builds do not expose.
 - Refuses archived conversations, subagent conversations, blank conversations,
   and conversations with no recorded directory.
 - The move needs the target workspace directory to exist. **New workspace…**

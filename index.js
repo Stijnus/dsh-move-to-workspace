@@ -19,9 +19,9 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { readdir, realpath, rm, stat } from 'node:fs/promises'
+import { lstat, readdir, realpath, rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, parse } from 'node:path'
 
 export const name = 'move-to-workspace'
 
@@ -41,6 +41,16 @@ const MAX_ORGANIZE_BODY_BYTES = 64 * 1024
 
 /** Same-origin endpoint that permanently deletes one stored conversation. */
 const DELETE_SESSION_ENDPOINT = '/delete-session'
+
+/** DSH Session ids are one path segment; this also keeps them safe as filenames. */
+const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/
+
+/**
+ * Sessions with a move or delete already running in this process. Both mutate
+ * the stored log and the workspace accounting, so overlapping requests for one
+ * Session must fail instead of racing each other.
+ */
+const mutationsInFlight = new Set()
 
 /** Stored plan for a failing request; `status` travels on the wire. */
 class MoveError extends Error {
@@ -145,6 +155,25 @@ async function serveMove(ctx, request, response) {
  *   target's directory.
  */
 async function moveSession(ctx, sessionId, workspaceId) {
+  if (mutationsInFlight.has(sessionId)) {
+    throw new MoveError(409, 'session-busy', 'Another move or delete is already running for this conversation.')
+  }
+  mutationsInFlight.add(sessionId)
+  try {
+    return await moveSessionLocked(ctx, sessionId, workspaceId)
+  } finally {
+    mutationsInFlight.delete(sessionId)
+  }
+}
+
+/**
+ * The move operation proper; the caller owns the in-flight reservation.
+ * @param ctx - host context.
+ * @param sessionId - Session to move.
+ * @param workspaceId - target Workspace identity.
+ * @returns the moved identity.
+ */
+async function moveSessionLocked(ctx, sessionId, workspaceId) {
   const registry = ctx.workspaceRegistry
   const target = registry.get(workspaceId)
   if (target === undefined) {
@@ -871,12 +900,34 @@ async function serveDeleteSession(ctx, request, response) {
  * Permanently remove one conversation: detach its workspace accounting, drop
  * archive/pin membership, delete the stored log directory and its projection
  * cache row, then tell connected Clients to drop the row. Refuses live Sessions
- * and subagent children, where removal would invalidate another live owner.
+ * and subagent children, and validates the stored log location before any
+ * registry mutation so a failed delete leaves the conversation where it was.
  * @param ctx - host context.
  * @param sessionId - Session to delete.
  * @returns confirmation of the removed log.
  */
-async function deleteSession(ctx, sessionId) {
+export async function deleteSession(ctx, sessionId) {
+  if (typeof sessionId !== 'string' || !SESSION_ID_PATTERN.test(sessionId)) {
+    throw new MoveError(400, 'invalid-session-id', `"${sessionId}" is not a stored Session id.`)
+  }
+  if (mutationsInFlight.has(sessionId)) {
+    throw new MoveError(409, 'session-busy', 'Another move or delete is already running for this conversation.')
+  }
+  mutationsInFlight.add(sessionId)
+  try {
+    return await deleteSessionLocked(ctx, sessionId)
+  } finally {
+    mutationsInFlight.delete(sessionId)
+  }
+}
+
+/**
+ * The delete operation proper; the caller owns the in-flight reservation.
+ * @param ctx - host context.
+ * @param sessionId - Session to delete.
+ * @returns confirmation of the removed log and cache row.
+ */
+async function deleteSessionLocked(ctx, sessionId) {
   const registry = ctx.workspaceRegistry
   const persistence = ctx.sessionPersistence
   let snapshot
@@ -888,48 +939,188 @@ async function deleteSession(ctx, sessionId) {
   if (snapshot === undefined) {
     throw new MoveError(404, 'session-not-found', 'That conversation no longer exists.')
   }
-  const header = snapshot.header
-  if (header.origin === 'subagent') {
+  if (snapshot.header.origin === 'subagent') {
     throw new MoveError(400, 'subagent-session', 'A subagent conversation cannot be deleted on its own.')
   }
+  assertSessionClosed(ctx, sessionId)
+
+  // Resolve the log location from the public `stat` snapshot before touching
+  // any registry state. The backend's `locate` helper is private and would
+  // leave the conversation ungrouped if it ever disappeared.
+  const logDirectory = sessionLogDirectory(snapshot.location, sessionId)
+  if (logDirectory === undefined) {
+    if (snapshot.location === undefined) {
+      throw new MoveError(409, 'session-unmaterialized', 'This conversation has no stored log yet, so there is nothing to delete.')
+    }
+    throw new MoveError(500, 'delete-unsafe-path', 'The stored log location is not the conversation\u2019s own directory, so nothing was deleted.')
+  }
+  let directoryInfo
+  try {
+    directoryInfo = await lstat(logDirectory)
+  } catch (error) {
+    if (!isErrorCode(error, 'ENOENT')) {
+      throw new MoveError(409, 'session-unreadable', 'The stored log directory cannot be inspected, so it was not deleted: ' + describeError(error))
+    }
+    directoryInfo = undefined
+  }
+  if (directoryInfo !== undefined && (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink())) {
+    throw new MoveError(500, 'delete-unsafe-path', 'The stored log location is not the conversation\u2019s own directory, so nothing was deleted.')
+  }
+
+  // Capture the exact grouping state so a failed removal can put it back.
+  const owners = []
+  for (const workspace of registry.list()) {
+    const index = workspace.sessionIds.indexOf(sessionId)
+    if (index === -1) continue
+    owners.push({ workspace, anchor: workspace.sessionIds[index + 1] })
+  }
+  const archived = registry.archivedSessionIds.includes(sessionId)
+  const pinned = registry.pinnedSessionIds.includes(sessionId)
+
+  try {
+    for (const owner of owners) await owner.workspace.detachSession(sessionId)
+    if (archived) await registry.unarchiveSession(sessionId)
+    if (pinned) await registry.unpinSession(sessionId)
+    // A tab can open the Session between the first check and this point.
+    assertSessionClosed(ctx, sessionId)
+  } catch (error) {
+    const restored = await restoreMembership(ctx, registry, sessionId, owners, archived, pinned)
+    if (error instanceof MoveError) {
+      throw new MoveError(error.status, error.code, error.message, { ...error.details, restored })
+    }
+    throw new MoveError(500, 'delete-failed', 'The conversation grouping could not be cleared before deletion: ' + describeError(error), { restored })
+  }
+
+  let removed = false
+  if (directoryInfo !== undefined) {
+    try {
+      await rm(logDirectory, { recursive: true, force: true })
+      removed = true
+    } catch (error) {
+      const restored = await restoreMembership(ctx, registry, sessionId, owners, archived, pinned)
+      throw new MoveError(500, 'delete-failed', 'The conversation log could not be removed: ' + describeError(error), { restored })
+    }
+  }
+
+  const cacheRemoved = await removeProjectionCacheRow(ctx, sessionId)
+  try {
+    ctx.emit('api-session/removed', sessionId)
+  } catch (error) {
+    ctx.logger.warn('move-to-workspace: could not announce the removed Session "' + sessionId + '": ' + describeError(error))
+  }
+  return {
+    sessionId,
+    removedLog: removed || directoryInfo === undefined,
+    logDirectory,
+    cacheRemoved,
+    ...(directoryInfo === undefined ? { missing: true } : {}),
+  }
+}
+
+/**
+ * The Session's own log directory, resolved from a public persistence location.
+ * The directory name must be the Session id: the JSONL backend stores each
+ * Session as `<root>/<encoded-cwd>/<sessionId>/session.v<N>.jsonl`, so anything
+ * else is not safe to remove recursively.
+ * @param location - `SessionPersistenceSnapshot.location`.
+ * @param sessionId - Session the location belongs to.
+ * @returns the directory, or undefined when the location is absent or unsafe.
+ */
+export function sessionLogDirectory(location, sessionId) {
+  if (location === null || typeof location !== 'object') return undefined
+  if (typeof location.path !== 'string' || !isAbsolute(location.path)) return undefined
+  const directory = dirname(location.path)
+  if (basename(directory) !== sessionId) return undefined
+  const parent = dirname(directory)
+  if (parent === directory || parent === parse(directory).root) return undefined
+  if (directory === homedir()) return undefined
+  return directory
+}
+
+/**
+ * Refuse deletion while a live Client Session or Agent still owns the log.
+ * @param ctx - host context.
+ * @param sessionId - Session to check.
+ */
+function assertSessionClosed(ctx, sessionId) {
   const liveSession = ctx.get('sessions')?.get(sessionId)
   const liveAgent = ctx.get('agents')?.get(sessionId)
   if (liveSession !== undefined || liveAgent !== undefined) {
     throw new MoveError(409, 'session-live', 'This conversation is currently open. Close it before deleting its log.')
   }
-  for (const workspace of registry.list()) {
-    if (!workspace.sessionIds.includes(sessionId)) continue
+}
+
+/**
+ * Re-apply the workspace/archive/pin state captured before a failed deletion.
+ * Best-effort: every step is reported, and the caller tells the user when the
+ * grouping could not be fully restored.
+ * @param ctx - host context.
+ * @param registry - workspace registry.
+ * @param sessionId - Session being restored.
+ * @param owners - captured owning workspaces and position anchors.
+ * @param archived - whether the Session was archived.
+ * @param pinned - whether the Session was pinned.
+ * @returns whether every captured membership and flag was restored.
+ */
+async function restoreMembership(ctx, registry, sessionId, owners, archived, pinned) {
+  let restored = true
+  for (const owner of owners) {
     try {
-      await workspace.detachSession(sessionId)
+      await owner.workspace.attachSession(sessionId)
+      if (typeof owner.workspace.insertSessionBefore === 'function') {
+        await owner.workspace.insertSessionBefore(sessionId, owner.anchor)
+      }
     } catch (error) {
-      ctx.logger.warn('move-to-workspace: could not detach "' + sessionId + '" before deletion: ' + describeError(error))
+      restored = false
+      ctx.logger.warn('move-to-workspace: could not restore "' + sessionId + '" to "' + owner.workspace.id + '": ' + describeError(error))
     }
   }
-  if (registry.archivedSessionIds.includes(sessionId)) {
-    try { await registry.unarchiveSession(sessionId) } catch {}
+  if (archived) {
+    try {
+      await registry.archiveSession(sessionId)
+    } catch (error) {
+      restored = false
+      ctx.logger.warn('move-to-workspace: could not re-archive "' + sessionId + '": ' + describeError(error))
+    }
   }
-  if (registry.pinnedSessionIds.includes(sessionId)) {
-    try { await registry.unpinSession(sessionId) } catch {}
+  if (pinned) {
+    try {
+      await registry.pinSession(sessionId)
+    } catch (error) {
+      restored = false
+      ctx.logger.warn('move-to-workspace: could not re-pin "' + sessionId + '": ' + describeError(error))
+    }
   }
-  const located = persistence.locate?.(header)
-  if (located?.path === undefined) {
-    throw new MoveError(500, 'delete-failed', 'The stored log location is unknown, so nothing was removed.')
-  }
-  const logDirectory = dirname(located.path)
+  return restored
+}
+
+/**
+ * Best-effort removal of the projection-cache row. The cache has no public
+ * delete method, so this derives the documented file name under the current
+ * DSH home; a leftover row is inert.
+ * @param ctx - host context.
+ * @param sessionId - Session whose cache row to remove.
+ * @returns whether the row is gone (including when it never existed).
+ */
+async function removeProjectionCacheRow(ctx, sessionId) {
   try {
-    await rm(logDirectory, { recursive: true, force: true })
-  } catch (error) {
-    throw new MoveError(500, 'delete-failed', 'The conversation log could not be removed: ' + describeError(error))
-  }
-  try {
-    await rm(join(homedir(), '.dsh', 'storages', 'session_projcache', 'sessions', sessionId + '.json'), { force: true })
+    await rm(projectionCachePath(sessionId), { force: true })
+    return true
   } catch (error) {
     ctx.logger.warn('move-to-workspace: projection cache row for "' + sessionId + '" was not removed: ' + describeError(error))
+    return false
   }
-  try {
-    ctx.emit('api-session/removed', sessionId)
-  } catch {}
-  return { sessionId, removedLog: true, logDirectory }
+}
+
+/** Current DSH data directory, honoring the CLI's DSH_HOME override. */
+function dshHome() {
+  const override = process.env.DSH_HOME
+  return typeof override === 'string' && override.trim() !== '' ? override : join(homedir(), '.dsh')
+}
+
+/** Documented projection-cache filename for one Session id. */
+function projectionCachePath(sessionId) {
+  return join(dshHome(), 'storages', 'session_projcache', 'sessions', sessionId + '.json')
 }
 
 /**

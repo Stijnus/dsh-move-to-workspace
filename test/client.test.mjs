@@ -14,9 +14,9 @@ const WORKSPACES = {
   pinnedSessionIds: [],
 }
 
-function loadClient() {
+function loadClient(workspaces = WORKSPACES) {
   const registrations = []
-  const renameCalls = []
+  const menuContributions = []
   const react = {
     createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
     useState: (initial) => [initial, () => {}],
@@ -58,23 +58,25 @@ function loadClient() {
         return () => {}
       },
     },
+    contextMenus: {
+      register(contribution) {
+        menuContributions.push(contribution)
+        return () => {}
+      },
+    },
     get(key) {
       if (key === 'uiWorkspace') return { pickDirectory: async () => null, openSession() {} }
-      if (key === 'workspaces') return { create: async () => ({ workspaceId: 'w3', sessionIds: [] }) }
-      if (key === 'sessions') {
+      if (key === 'workspaces') {
         return {
-          using: async (sessionId, _options, operation) => {
-            const call = { sessionId, title: null }
-            renameCalls.push(call)
-            await operation({ binding: { session: { rename: async (title) => { call.title = title } } } })
-          },
+          create: async () => ({ workspaceId: 'w3', sessionIds: [] }),
+          list: { getSnapshot: () => workspaces },
         }
       }
       return undefined
     },
   }
   module.apply(ctx)
-  return { registrations, react, renameCalls }
+  return { registrations, react, menuContributions }
 }
 
 function slotProps(overrides = {}) {
@@ -101,51 +103,45 @@ function textOf(node) {
   return textOf(node.children)
 }
 
-test('registers the session-row actions and both dialog overlays', () => {
-  const { registrations } = loadClient()
-  const menu = registrations.find((entry) => entry.spec.id === 'move-to-workspace')
-  assert.ok(menu, 'move menu registration exists')
-  assert.equal(menu.spec.name, 'sidebar.workspaces.session.menu.item')
-  assert.equal(menu.spec.order, 350)
+test('registers the structured session actions, icons, and dialog overlays', () => {
+  const { registrations, menuContributions } = loadClient()
+  const move = menuContributions.find((entry) => entry.id === 'move-to-workspace.move')
+  assert.ok(move, 'move contribution exists')
+  assert.equal(move.target, 'session')
+  assert.equal(move.order, 350)
+  const remove = menuContributions.find((entry) => entry.id === 'move-to-workspace.delete')
+  assert.ok(remove, 'delete contribution exists')
+  assert.equal(remove.target, 'session')
+  assert.equal(remove.order, 700)
+  const deleteAction = remove.resolve({ sessionId: 's1', displayTitle: 'Row' })[0]
+  assert.equal(deleteAction.danger, true)
+  assert.equal(deleteAction.separatorBefore, true)
+
+  const icons = registrations.filter((entry) => entry.spec.name === 'contextMenu.icon').map((entry) => entry.spec.key)
+  assert.deepEqual(icons.sort(), ['move-to-workspace.delete', 'move-to-workspace.move'])
+
   const organize = registrations.find((entry) => entry.spec.id === 'organize-conversations')
-  assert.ok(organize, 'organize menu registration exists')
+  assert.ok(organize, 'organize still registers until it moves to the workspace menu')
   assert.equal(organize.spec.name, 'sidebar.workspaces.session.menu.item')
-  assert.equal(organize.spec.order, 40)
-  const overlay = registrations.find((entry) => entry.spec.id === 'move-to-workspace.dialog')
-  assert.ok(overlay, 'move overlay registration exists')
-  assert.equal(overlay.spec.name, 'shell.overlay')
-  const organizeOverlay = registrations.find((entry) => entry.spec.id === 'move-to-workspace.organize')
-  assert.ok(organizeOverlay, 'organize overlay registration exists')
-  assert.equal(organizeOverlay.spec.name, 'shell.overlay')
-  const deleteRow = registrations.find((entry) => entry.spec.id === 'delete-conversation')
-  assert.ok(deleteRow, 'delete menu registration exists')
-  assert.equal(deleteRow.spec.name, 'sidebar.workspaces.session.menu.item')
-  assert.equal(deleteRow.spec.order, 410)
-  const deleteOverlay = registrations.find((entry) => entry.spec.id === 'move-to-workspace.delete')
-  assert.ok(deleteOverlay, 'delete overlay registration exists')
-  assert.equal(deleteOverlay.spec.name, 'shell.overlay')
-  const renameRows = registrations.filter((entry) => entry.spec.id === 'rename')
-  assert.equal(renameRows.length, 1, 'the confirming rename shadows the built-in row once')
-  assert.equal(renameRows[0].spec.name, 'sidebar.workspaces.session.menu.item')
-  assert.equal(renameRows[0].spec.order, 200)
-  const renameOverlay = registrations.find((entry) => entry.spec.id === 'move-to-workspace.rename')
-  assert.ok(renameOverlay, 'rename overlay registration exists')
-  assert.equal(renameOverlay.spec.name, 'shell.overlay')
+
+  for (const id of ['move-to-workspace.dialog', 'move-to-workspace.organize', 'move-to-workspace.delete']) {
+    const overlay = registrations.find((entry) => entry.spec.id === id)
+    assert.ok(overlay, 'overlay ' + id + ' exists')
+    assert.equal(overlay.spec.name, 'shell.overlay')
+  }
+
+  assert.equal(registrations.filter((entry) => entry.spec.id === 'rename').length, 0, 'the native Rename row is no longer shadowed')
+  assert.equal(registrations.filter((entry) => entry.spec.id === 'delete-conversation').length, 0, 'no legacy delete row')
+  assert.equal(registrations.filter((entry) => entry.spec.id === 'move-to-workspace').length, 0, 'no legacy move row')
 })
 
-test('the menu row is offered for ordinary rows and hidden for archived rows', () => {
-  const { registrations } = loadClient()
-  const menu = registrations.find((entry) => entry.spec.id === 'move-to-workspace').component
-  const row = called(menu({ sessionId: 's1', displayTitle: 'Row', useMenuOpenState: () => [false, () => {}], ...slotProps() }))
-  assert.equal(row.type, 'button')
-  assert.equal(row.props.role, 'menuitem')
-  const archived = menu({
-    sessionId: 's1',
-    displayTitle: 'Row',
-    useMenuOpenState: () => [false, () => {}],
-    ...slotProps({ useWorkspaces: (selector) => selector({ ...WORKSPACES, archivedSessionIds: ['s1'] }) }),
-  })
-  assert.equal(archived, null)
+test('the move action is offered for ordinary rows and withdrawn for archived rows', () => {
+  const { menuContributions } = loadClient()
+  const move = menuContributions.find((entry) => entry.id === 'move-to-workspace.move')
+  assert.equal(move.resolve({ sessionId: 's1', displayTitle: 'Row' }).length, 1)
+  const archived = loadClient({ ...WORKSPACES, archivedSessionIds: ['s1'] })
+  const archivedMove = archived.menuContributions.find((entry) => entry.id === 'move-to-workspace.move')
+  assert.equal(archivedMove.resolve({ sessionId: 's1', displayTitle: 'Row' }).length, 0)
 })
 
 test('the organize action opens a preview dialog', () => {
@@ -162,66 +158,27 @@ test('the organize action opens a preview dialog', () => {
   assert.ok(text.includes('organize.loading'), 'dialog starts by loading the plan')
 })
 
-function findNode(node, predicate) {
-  if (node === undefined || node === null || node === false) return undefined
-  if (Array.isArray(node)) {
-    for (const child of node) {
-      const found = findNode(child, predicate)
-      if (found !== undefined) return found
-    }
-    return undefined
-  }
-  if (typeof node !== 'object') return undefined
-  if (predicate(node)) return node
-  return findNode(node.children, predicate)
-}
-
-test('the rename action opens a confirmation and saves the edited title', async () => {
-  const { registrations, renameCalls } = loadClient()
-  const menu = registrations.find((entry) => entry.spec.id === 'rename').component
-  const overlay = registrations.find((entry) => entry.spec.id === 'move-to-workspace.rename').component
-  const row = called(menu({ sessionId: 's1', displayTitle: 'Old title', useMenuOpenState: () => [false, () => {}], ...slotProps() }))
-  assert.equal(row.type, 'button')
-  row.props.onClick()
-  const tree = called(overlay(slotProps()))
-  const text = textOf(tree)
-  assert.ok(text.includes('rename.title'), 'rename dialog is rendered')
-  assert.ok(text.includes('rename.confirm'), 'rename confirmation button is rendered')
-  const input = findNode(tree, (node) => node.type === 'input')
-  assert.ok(input, 'title input is rendered')
-  assert.equal(input.props.value, 'Old title')
-  const confirm = findNode(tree, (node) => node.type === 'button' && textOf(node).includes('rename.confirm'))
-  assert.ok(confirm, 'confirm button found')
-  confirm.props.onClick()
-  await new Promise((resolve) => setTimeout(resolve, 0))
-  assert.equal(renameCalls.length, 1)
-  assert.deepEqual(renameCalls[0], { sessionId: 's1', title: 'Old title' })
-})
-
 test('the delete action asks for confirmation before removing anything', () => {
-  const { registrations } = loadClient()
-  const menu = registrations.find((entry) => entry.spec.id === 'delete-conversation').component
+  const { registrations, menuContributions } = loadClient()
+  const remove = menuContributions.find((entry) => entry.id === 'move-to-workspace.delete')
+  const action = remove.resolve({ sessionId: 's1', displayTitle: 'Delete me' })[0]
+  action.run()
   const overlay = registrations.find((entry) => entry.spec.id === 'move-to-workspace.delete').component
-  let fetchCalls = 0
-  const row = called(menu({ sessionId: 's1', displayTitle: 'Delete me', useMenuOpenState: () => [false, () => {}], ...slotProps() }))
-  assert.equal(row.type, 'button')
-  assert.equal(row.props.role, 'menuitem')
-  row.props.onClick()
   const tree = called(overlay(slotProps()))
   const text = textOf(tree)
   assert.ok(text.includes('delete.title'), 'confirmation title is rendered')
   assert.ok(text.includes('delete.warning'), 'destructive warning is rendered')
   assert.ok(text.includes('delete.confirm'), 'confirm button is rendered')
   assert.ok(text.includes('delete.description'), 'conversation description is rendered')
-  assert.equal(fetchCalls, 0, 'nothing is requested before confirmation')
+  assert.ok(text.includes('s1'), 'the session id is shown')
 })
 
-test('clicking the row opens a dialog that can register a new workspace', () => {
-  const { registrations } = loadClient()
-  const menu = registrations.find((entry) => entry.spec.id === 'move-to-workspace').component
+test('the move action opens a dialog that can register a new workspace', () => {
+  const { registrations, menuContributions } = loadClient()
+  const move = menuContributions.find((entry) => entry.id === 'move-to-workspace.move')
+  const action = move.resolve({ sessionId: 's1', displayTitle: 'Row' })[0]
+  action.run()
   const overlay = registrations.find((entry) => entry.spec.id === 'move-to-workspace.dialog').component
-  const row = called(menu({ sessionId: 's1', displayTitle: 'Row', useMenuOpenState: () => [false, () => {}], ...slotProps() }))
-  row.props.onClick()
   const tree = called(overlay(slotProps()))
   const text = textOf(tree)
   assert.ok(text.includes('dialog.create'), 'create-workspace row is rendered')

@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.2.0 — 2026-12-05
+
+### Changed
+
+- Session actions now contribute through Harness's shared context menu
+  (`ctx.contextMenus`) instead of the legacy slot. Move and Delete keep their
+  icons and ordering, and Delete picks up the native destructive styling and a
+  separator. The plugin now requires DeepSeek Harness `0.2.2-rc.5` or newer.
+- Removed the plugin's Rename row. Harness registers its own structured Rename
+  action, so the legacy shadow produced a second Rename entry that could not be
+  elected away.
+
+### Fixed
+
+- Delete resolves the stored log through the public
+  `SessionPersistenceSnapshot.location` instead of the backend's private
+  `locate` helper.
+- Delete validates that the location is the conversation's own directory before
+  removing anything recursively, and refuses an unmaterialized log or a
+  malformed Session id.
+- Delete no longer clears workspace/archive/pin state before it knows the log is
+  removable: the steps are ordered and rolled back when removal fails, and the
+  failure reports whether the grouping was restored.
+- Delete honors `DSH_HOME` when it removes the projection-cache row.
+- A move and a delete for the same conversation can no longer overlap.
+
+### Added
+
+- Host tests for deletion: success, unsafe location, missing log, live session,
+  unknown/subagent/malformed ids, detach failure, removal failure with rollback,
+  cache cleanup, and the route-level id refusal.
+
 ## 0.1.13 — 2026-10-28
 
 ### Changed
